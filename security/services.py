@@ -21,20 +21,34 @@ def user_has_permission(user, permission_code):
     ).exists()
 
 
+def _user_permission_codes(user, permission_codes):
+    """Codes (parmi `permission_codes`) effectivement détenus par l'utilisateur — 1 requête."""
+    return set(
+        Permission.objects.filter(
+            rolepermission__role__userrole__user=user,
+            code__in=list(permission_codes),
+        ).values_list('code', flat=True)
+    )
+
+
 def user_has_all_permissions(user, permission_codes: list):
     # Vérifie si l'utilisateur possède TOUTES les permissions
-    for code in permission_codes:
-        if not user_has_permission(user, code):
-            return False
-    return True
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_superuser or not permission_codes:
+        return True
+    return set(permission_codes) <= _user_permission_codes(user, permission_codes)
 
 
 def user_has_any_permission(user, permission_codes: list):
     # Vérifie si l'utilisateur possède AU MOINS une permission
-    for code in permission_codes:
-        if user_has_permission(user, code):
-            return True
-    return False
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_superuser:
+        return True
+    if not permission_codes:
+        return False
+    return bool(_user_permission_codes(user, permission_codes))
 
 #Assigner un rôle à un utilisateur
 def assign_role_to_user(user, role_code):

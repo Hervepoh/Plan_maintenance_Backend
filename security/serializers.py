@@ -16,9 +16,9 @@ class RoleSerializer(serializers.ModelSerializer):
         fields = ["id", "nom", "code_role","description", "date_creation", "permissions"]
 
     def get_permissions(self, obj):
-        # Utilisation du related_name 'role_permissions' défini dans le modèle
-        role_permissions = obj.role_permissions.all().select_related('permission')
-        permissions = [rp.permission for rp in role_permissions]
+        # .all() sans select_related pour profiter d'un éventuel
+        # prefetch_related('role_permissions__permission') côté appelant.
+        permissions = [rp.permission for rp in obj.role_permissions.all()]
         return PermissionSerializer(permissions, many=True).data
         
 class RolePermissionSerializer(serializers.ModelSerializer):

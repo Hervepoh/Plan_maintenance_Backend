@@ -1,7 +1,7 @@
 from rest_framework.routers import DefaultRouter
 from .views import (
     PlanningViewSet, TravailViewSet,
-    TypeActiviteViewSet,
+    TypeActiviteViewSet, kpi,
 )
 from django.urls import path, include
 from user.views import get_charges_consignation
@@ -19,8 +19,15 @@ router.register(r'travaux', TravailViewSet, basename='travail')
 
 urlpatterns = [
     path('charges-consignation/', get_charges_consignation, name='charges-consignation'),
+    path('kpi/', kpi, name='kpi'),
     path('', include(router.urls)),
 ]
+
+# Ajouts recette UAT :
+# POST        /plannings/importer/                    créer un planning + ses travaux (atomique)
+# GET         /plannings/stats/                       compteurs temps réel des tableaux de bord
+# POST        /travaux/<id>/programmer/               programmation (CCR) : date + chargé de consignation
+# GET         /kpi/?annee=2026&mois=6                 rapport KPI mensuel calculé
 
 
 # Routes générées :

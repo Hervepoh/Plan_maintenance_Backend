@@ -1,9 +1,51 @@
-from django.db import models
+import math
+import uuid
+from datetime import timedelta
+from decimal import Decimal
+
+from django.db import models, transaction, IntegrityError
+from django.utils import timezone
+from django.utils.translation import gettext as _
+
 from pilotage.models import Workflow, WorkflowStep
 from user.models import Utilisateur, EntiteMetier
-from referentiel.models import Reference
-from django.utils.translation import gettext as _
-import uuid
+from referentiel.models import Reference, Region
+
+
+def next_sequence_code(model, field, prefix, width=4):
+    """
+    Prochain code séquentiel « {prefix}{n:0width} » pour `model.field`.
+    Basé sur le plus grand numéro existant (et non sur un count(), qui
+    produit des doublons après une suppression).
+    """
+    last = (model.objects.filter(**{f"{field}__startswith": prefix})
+            .order_by(f"-{field}").values_list(field, flat=True).first())
+    number = 1
+    if last:
+        try:
+            number = int(str(last)[len(prefix):].split('-')[0]) + 1
+        except (ValueError, IndexError):
+            number = model.objects.filter(**{f"{field}__startswith": prefix}).count() + 1
+    return f"{prefix}{number:0{width}d}"
+
+
+def save_with_unique_code(instance, field, make_code, save_super, attempts=5):
+    """
+    Sauvegarde en générant un code unique. En cas de collision (deux
+    créations simultanées), le code est régénéré et l'enregistrement
+    retenté dans un savepoint.
+    """
+    if getattr(instance, field):
+        return save_super()
+    for attempt in range(attempts):
+        setattr(instance, field, make_code())
+        try:
+            with transaction.atomic():
+                return save_super()
+        except IntegrityError:
+            setattr(instance, field, '')
+            if attempt == attempts - 1:
+                raise
 
 
 class TypeActivite(models.Model):
@@ -32,30 +74,15 @@ class Planning(models.Model):
     date_modification = models.DateTimeField(auto_now=True)
 
     def save(self, *args, **kwargs):
-        if not self.code:
-            self.code = self._generate_code()
-        super().save(*args, **kwargs)
+        save_with_unique_code(
+            self, 'code', self._generate_code,
+            lambda: super(Planning, self).save(*args, **kwargs),
+        )
 
     def _generate_code(self):
-        from django.utils import timezone
-        now = timezone.now()
-        prefix = f"PLAN-{now.strftime('%Y%m')}"
-        
-        # On cherche le dernier code généré pour ce mois pour incrémenter correctement
-        last_planning = Planning.objects.filter(code__startswith=prefix).order_by('code').last()
-        
-        if last_planning:
-            try:
-                # On extrait le numéro à la fin du code (ex: 0005 de PLAN-202405-0005)
-                last_number = int(last_planning.code.split('-')[-1])
-                new_number = last_number + 1
-            except (ValueError, IndexError):
-                # Si le format est imprévu, on se rabat sur le count pour éviter de bloquer
-                new_number = Planning.objects.filter(code__startswith=prefix).count() + 1
-        else:
-            new_number = 1
-            
-        return f"{prefix}-{new_number:04d}"
+        # Ex : PLAN-202405-0005
+        prefix = f"PLAN-{timezone.now().strftime('%Y%m')}-"
+        return next_sequence_code(Planning, 'code', prefix)
 
     def __str__(self):
         return f"{self.code} - {self.nom}"
@@ -96,7 +123,50 @@ class Travail(models.Model):
         POSTES = "POSTES", _("coupure au niveau du Postes(affecte tous les départs)")
         RAME  = "RAME", _("coupure au niveau de la Rame (affecte tous les départs de la rame)")
         DEPARTS = "DEPARTS", _("Départs (affecte seulement les départs concernés)")
-        
+
+    # ── Sous-ensembles de la Distribution (recette UAT) ──
+    class SousSegment(models.TextChoices):
+        POSTE_SOURCE = "POSTE_SOURCE", _("Distribution poste source")
+        RESEAU_HTA   = "RESEAU_HTA",   _("Distribution réseau HTA")
+        RESEAU_BT    = "RESEAU_BT",    _("Distribution réseau BT")
+
+    class TypeOuvrage(models.TextChoices):
+        TRANSFO_HTB_HTA     = "TRANSFO_HTB_HTA",     _("Transformateur HTB/HTA")
+        RAME_HTA            = "RAME_HTA",            _("Rame HTA")
+        CELLULE_DEPART_HTA  = "CELLULE_DEPART_HTA",  _("Cellule départ HTA")
+        LIGNE_HTA           = "LIGNE_HTA",           _("Ligne HTA")
+        POSTE_HTA_BT_POTEAU = "POSTE_HTA_BT_POTEAU", _("Poste HTA/BT sur poteau")
+        POSTE_HTA_BT_CABINE = "POSTE_HTA_BT_CABINE", _("Poste HTA/BT en cabine")
+        POSTE_HTA_HTA       = "POSTE_HTA_HTA",       _("Poste HTA/HTA")
+        OCR                 = "OCR",                 _("OCR (IACM, PMR, etc.)")
+        LIGNE_BT            = "LIGNE_BT",            _("Ligne / réseau BT")
+        BRANCHEMENT_BT      = "BRANCHEMENT_BT",      _("Branchements BT")
+        AUTRE               = "AUTRE",               _("Autre")
+
+    class NatureTravaux(models.TextChoices):
+        MAINTENANCE           = "MAINTENANCE",           _("Maintenance")
+        NOUVELLE_CONSTRUCTION = "NOUVELLE_CONSTRUCTION", _("Nouvelle construction")
+        DEPLACEMENT           = "DEPLACEMENT",           _("Déplacement")
+        AUTRE                 = "AUTRE",                 _("Autre")
+
+    class SourceFinancement(models.TextChoices):
+        CAPEX_INTERNE = "CAPEX_INTERNE", _("Projet CAPEX interne")
+        OPEX          = "OPEX",          _("OPEX")
+        PFOR          = "PFOR",          _("PFOR")
+        PARSEC        = "PARSEC",        _("PARSEC")
+        AUTRE         = "AUTRE",         _("Autre")
+
+    # Ouvrages autorisés par sous-ensemble Distribution
+    OUVRAGES_PAR_SOUS_SEGMENT = {
+        "POSTE_SOURCE": {"TRANSFO_HTB_HTA", "RAME_HTA", "CELLULE_DEPART_HTA", "AUTRE"},
+        "RESEAU_HTA": {"LIGNE_HTA", "POSTE_HTA_BT_POTEAU", "POSTE_HTA_BT_CABINE",
+                       "POSTE_HTA_HTA", "OCR", "AUTRE"},
+        "RESEAU_BT": {"LIGNE_BT", "BRANCHEMENT_BT", "POSTE_HTA_BT_POTEAU",
+                      "POSTE_HTA_BT_CABINE", "AUTRE"},
+    }
+    # Niveau de tension implicite de chaque sous-ensemble
+    RESEAU_PAR_SOUS_SEGMENT = {"POSTE_SOURCE": "HTA", "RESEAU_HTA": "HTA", "RESEAU_BT": "BT"}
+
     STATUT_TRAVAUX = [
         ('BROUILLON', 'Brouillon'),
         ('SOUMIS', 'Soumis'),
@@ -138,6 +208,18 @@ class Travail(models.Model):
     type_reseau = models.CharField(max_length=10, choices=TypeReseau.choices, null=True, blank=True)
     consistance_travaux = models.TextField(blank=True)
 
+    #  Gabarit Distribution par sous-ensemble
+    sous_segment = models.CharField(max_length=20, choices=SousSegment.choices, null=True, blank=True)
+    region_electrique = models.ForeignKey(Region, on_delete=models.SET_NULL, null=True, blank=True,
+                                          related_name='travaux')
+    unite_exploitation = models.CharField(max_length=150, blank=True)
+    nom_depart = models.CharField(max_length=150, blank=True)
+    type_ouvrage = models.CharField(max_length=30, choices=TypeOuvrage.choices, null=True, blank=True)
+    nature_travaux = models.CharField(max_length=30, choices=NatureTravaux.choices, null=True, blank=True)
+    source_financement = models.CharField(max_length=20, choices=SourceFinancement.choices, null=True, blank=True)
+    code_projet = models.CharField(max_length=50, blank=True)
+    responsable_travaux = models.CharField(max_length=150, blank=True)
+
     #  Localisation & Consistance (DISTRIBUTION)
     troncons_consignes = models.TextField(blank=True)
     localites_impactees = models.CharField(max_length=255, blank=True)
@@ -177,23 +259,43 @@ class Travail(models.Model):
     date_modification = models.DateTimeField(auto_now=True)
 
              
+    UNITE_EN_HEURES = {'HEURES': 1, 'JOURS': 24, 'SEMAINES': 24 * 7}
+
+    def duree_en_heures(self):
+        if not self.duree:
+            return None
+        return self.duree * self.UNITE_EN_HEURES.get(self.unite_duree or 'HEURES', 1)
+
     def save(self, *args, **kwargs):
-          # Determiner le type_alignement automatiquement
+        # Déterminer le type_alignement automatiquement
         if not self.type_alignement and self.reference:
             self.type_alignement = self._determiner_type_alignement()
-        if self.heure_debut_planifie and self.duree:
-            from datetime import timedelta
-            if self.unite_duree == 'HEURES':
-                self.heure_fin_planifie = self.heure_debut_planifie + timedelta(hours=self.duree)
-            else:
-                self.heure_fin_planifie = self.heure_debut_planifie + timedelta(days=self.duree)
+
+        # Distribution : le niveau de tension découle du sous-ensemble
+        if self.sous_segment and not self.type_reseau:
+            self.type_reseau = self.RESEAU_PAR_SOUS_SEGMENT.get(self.sous_segment)
+
+        # Fin planifiée = début + durée (heures, jours ou semaines)
+        heures = self.duree_en_heures()
+        if self.heure_debut_planifie and heures:
+            self.heure_fin_planifie = self.heure_debut_planifie + timedelta(hours=heures)
+
+        # ENF prévue (MWh) = puissance interrompue (MW) × durée (h), si non saisie
+        if self.prevision_enf_mwh is None and self.prevision_puissance_interrompue is not None and heures:
+            self.prevision_enf_mwh = (Decimal(self.prevision_puissance_interrompue) * Decimal(heures)).quantize(Decimal('0.01'))
 
         if self.date_programmee and self.heure_debut_planifie:
-            self.nombre_jours_avant_travaux = (
-                self.heure_debut_planifie.date() - self.date_programmee
-            ).days
+            debut_local = timezone.localtime(self.heure_debut_planifie) if timezone.is_aware(self.heure_debut_planifie) else self.heure_debut_planifie
+            self.nombre_jours_avant_travaux = (debut_local.date() - self.date_programmee).days
+        elif not self.date_programmee:
+            self.nombre_jours_avant_travaux = None
 
         super().save(*args, **kwargs)
+
+    @staticmethod
+    def heures_entre(debut, fin):
+        """Durée entière (arrondie au supérieur) en heures entre deux datetimes."""
+        return max(1, math.ceil((fin - debut).total_seconds() / 3600))
         
     def _determiner_type_alignement(self):
         if self.segment == 'TRANSPORT':

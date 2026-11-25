@@ -38,9 +38,9 @@ class WorkflowStep(models.Model):
         return f"{self.workflow.name} - Step {self.number} : {self.name}"
 
     class Meta:
+        # Les étapes s'affichent toujours dans l'ordre du workflow.
         ordering = ['number']
         unique_together = ('workflow', 'number')
-        ordering = ['-created_at']
 
 
 #  WORKFLOW TRANSITION

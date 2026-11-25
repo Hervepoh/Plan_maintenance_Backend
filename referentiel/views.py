@@ -4,12 +4,24 @@ from rest_framework.decorators import action
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import extend_schema_view, extend_schema, OpenApiParameter
 from drf_spectacular.types import OpenApiTypes
+from rest_framework.permissions import IsAuthenticated
+from security.permission import ReadOnlyOrHasAnyPermission
 from .models import Centrale, TypeReferentiel, Reference, ReferentielItem, Region
 from .serializers import(
     CentraleSerializer, TypeReferentielSerializer,
     ReferenceSerializer, ReferentielItemSerializer,
     RegionSerializer
 )
+
+# Lecture : tout utilisateur connecté. Écriture : administration, ou
+# opérateurs/gestionnaires (l'import de planning crée des références).
+REFERENTIEL_WRITE = ['MANAGE_USERS', 'MANAGE_WORKFLOW', 'CREATE_PLANNING', 'CREATE_TRAVAIL']
+
+
+class _ReferentielPermissionMixin:
+    permission_classes = [IsAuthenticated, ReadOnlyOrHasAnyPermission]
+    write_permissions = REFERENTIEL_WRITE
+
 
 _TAG = dict(
     list=extend_schema(tags=["Referentiel"]),
@@ -22,16 +34,16 @@ _TAG = dict(
 
 
 @extend_schema_view(**_TAG)
-class CentraleViewSet(viewsets.ModelViewSet):
+class CentraleViewSet(_ReferentielPermissionMixin, viewsets.ModelViewSet):
     queryset = Centrale.objects.all().order_by('valeur')
     serializer_class = CentraleSerializer
 
 @extend_schema_view(**_TAG)
-class RegionViewset(viewsets.ModelViewSet):
+class RegionViewset(_ReferentielPermissionMixin, viewsets.ModelViewSet):
     queryset= Region.objects.all().order_by('code')
     serializer_class= RegionSerializer
 @extend_schema_view(**_TAG)
-class TypeReferentielViewSet(viewsets.ModelViewSet):
+class TypeReferentielViewSet(_ReferentielPermissionMixin, viewsets.ModelViewSet):
     queryset = TypeReferentiel.objects.all().order_by('nom')
     serializer_class = TypeReferentielSerializer
 
@@ -68,7 +80,7 @@ _REFERENCE_TAG = dict(
 
 
 @extend_schema_view(**_REFERENCE_TAG)
-class ReferenceViewSet(viewsets.ModelViewSet):
+class ReferenceViewSet(_ReferentielPermissionMixin, viewsets.ModelViewSet):
     queryset = Reference.objects.select_related('entite_metier').prefetch_related('items__type').all()
     serializer_class = ReferenceSerializer
 
@@ -98,7 +110,7 @@ class ReferenceViewSet(viewsets.ModelViewSet):
 
 
 @extend_schema_view(**_TAG)
-class ReferentielItemViewSet(viewsets.ModelViewSet):
+class ReferentielItemViewSet(_ReferentielPermissionMixin, viewsets.ModelViewSet):
     queryset = ReferentielItem.objects.select_related('type', 'reference').all()
     serializer_class = ReferentielItemSerializer
 

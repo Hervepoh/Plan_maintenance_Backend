@@ -1,141 +1,104 @@
-# ldap_auth.py
-import os
-from ldap3 import Server, Connection, ALL, SUBTREE
-from ldap3.core.exceptions import LDAPException, LDAPBindError, LDAPSocketOpenError, LDAPInvalidFilterError
+"""
+Authentification Active Directory (LDAP).
+
+- Le filtre de recherche est échappé (protection contre l'injection LDAP).
+- Aucune donnée personnelle n'est écrite dans la sortie standard : les
+  erreurs sont journalisées via `logging`, sans le contenu de l'annuaire.
+"""
 import logging
-from dotenv import load_dotenv
- 
-# Charger les variables d'environnement
-load_dotenv()
- 
-# Configuration du logger
-logging.basicConfig(level=logging.INFO)
+
+from django.conf import settings
+from ldap3 import Server, Connection, ALL, SUBTREE
+from ldap3.core.exceptions import LDAPBindError, LDAPSocketOpenError
+from ldap3.utils.conv import escape_filter_chars
+
 logger = logging.getLogger(__name__)
- 
+
+SEARCH_BASES = (
+    "OU=Guests,OU=Cameroon,DC=camlight,DC=cm",
+    "OU=Eneo People,OU=People,OU=Cameroon,DC=camlight,DC=cm",
+)
+ATTRIBUTES = ['mail', 'givenName', 'sn', 'displayName', 'memberOf', 'distinguishedName']
+
+
+class LDAPAuthError(Exception):
+    """Échec d'authentification AD (message destiné à l'utilisateur)."""
+
+
+def _attr(entry, name, default=""):
+    return str(getattr(entry, name)) if hasattr(entry, name) else default
+
+
 def ldap_login(user_id, password):
     """
-    Fonction d'authentification Active Directory (adaptée du code JavaScript)
+    Vérifie les identifiants sur l'Active Directory et retourne les
+    informations de l'utilisateur. Lève LDAPAuthError en cas d'échec.
     """
-    # Configuration basée sur votre code JavaScript
-    LDAP_SERVER = os.getenv("LDAP_SERVER")
-    LDAP_DOMAIN = os.getenv("LDAP_DOMAIN")
-    LDAP_URL = f"ldap://{LDAP_SERVER}:{os.getenv('LDAP_PORT')}"
-    print(f"Tentative de connexion AD pour: {user_id}")
+    if not user_id or not password:
+        raise LDAPAuthError("Nom utilisateur ou mot de passe manquant")
+
+    server_url = f"ldap://{settings.LDAP_SERVER}:{settings.LDAP_PORT}"
+    user_dn = f"{user_id}@{settings.LDAP_DOMAIN}"
+    conn = None
     try:
-        # --- CONNEXION ET AUTHENTIFICATION ---
-        # Format UPN comme dans votre code JavaScript
-        user_dn = f"{user_id}@{LDAP_DOMAIN}"
-        print(f"Tentative de bind avec: {user_dn}")
-        # Création du serveur
-        server = Server(LDAP_URL, get_info=ALL)
-        # Connexion et authentification
-        conn = Connection(server, user=user_dn, password=password, auto_bind=True)
-        print(f"Authentification AD réussie pour: {user_id}")
-        # --- RECHERCHE DES INFORMATIONS UTILISATEUR ---
-        # Recherche dans OU=Guests,OU=Cameroon (premier essai)
-        search_base = "OU=Guests,OU=Cameroon,DC=camlight,DC=cm"
-        search_filter = f"(&(objectCategory=person)(objectclass=user)(sAMAccountName={user_id}))"
-        attributes = ['mail', 'givenName', 'sn', 'displayName', 'memberOf', 'distinguishedName']
-        print(f"Recherche dans: {search_base}")
-        conn.search(
-            search_base=search_base,
-            search_filter=search_filter,
-            search_scope=SUBTREE,
-            attributes=attributes
+        server = Server(server_url, get_info=ALL, connect_timeout=5)
+        conn = Connection(server, user=user_dn, password=password, auto_bind=True, receive_timeout=10)
+
+        search_filter = (
+            "(&(objectCategory=person)(objectclass=user)"
+            f"(sAMAccountName={escape_filter_chars(str(user_id))}))"
         )
-        # Si non trouvé dans Guests, recherche dans Eneo People
+        for base in SEARCH_BASES:
+            conn.search(search_base=base, search_filter=search_filter,
+                        search_scope=SUBTREE, attributes=ATTRIBUTES)
+            if conn.entries:
+                break
         if not conn.entries:
-            search_base = "OU=Eneo People,OU=People,OU=Cameroon,DC=camlight,DC=cm"
-            print(f"Non trouvé, recherche dans: {search_base}")
-            conn.search(
-                search_base=search_base,
-                search_filter=search_filter,
-                search_scope=SUBTREE,
-                attributes=attributes
-            )
-            if not conn.entries:
-                print("Utilisateur non trouvé dans l'annuaire AD")
-                raise Exception("Votre compte n'est pas valide dans l'annuaire de l'entreprise ENEO")
-        # --- EXTRACTION DES DONNÉES UTILISATEUR ---
-        user_data = conn.entries[0]
-        print("userData:", user_data)
-        # Formatage des données
-        user_info = {
+            raise LDAPAuthError("Votre compte n'est pas valide dans l'annuaire de l'entreprise ENEO")
+
+        entry = conn.entries[0]
+        given, sn = _attr(entry, 'givenName'), _attr(entry, 'sn')
+        dn = _attr(entry, 'distinguishedName', str(entry.entry_dn))
+        return {
             'username': user_id,
-            'dn': str(user_data.distinguishedName) if hasattr(user_data, 'distinguishedName') else str(user_data.entry_dn),
-            'email': str(user_data.mail) if hasattr(user_data, 'mail') else "",
-            'givenName': str(user_data.givenName) if hasattr(user_data, 'givenName') else "",
-            'sn': str(user_data.sn) if hasattr(user_data, 'sn') else "",
-            'displayName': str(user_data.displayName) if hasattr(user_data, 'displayName') else 
-                          f"{str(user_data.givenName) if hasattr(user_data, 'givenName') else ''} {str(user_data.sn) if hasattr(user_data, 'sn') else ''}".strip(),
-            'groups': [str(group) for group in user_data.memberOf] if hasattr(user_data, 'memberOf') else [],
-            'distinguishedName': str(user_data.distinguishedName) if hasattr(user_data, 'distinguishedName') else str(user_data.entry_dn)
+            'dn': dn,
+            'email': _attr(entry, 'mail'),
+            'givenName': given,
+            'sn': sn,
+            'displayName': _attr(entry, 'displayName', f"{given} {sn}".strip()),
+            'groups': [str(g) for g in entry.memberOf] if hasattr(entry, 'memberOf') else [],
+            'distinguishedName': dn,
         }
-        print(f"Utilisateur trouvé: {user_info['displayName']}")
-        return user_info
+
+    except LDAPAuthError:
+        raise
     except LDAPBindError as e:
-        # --- GESTION DES ERREURS D'AUTHENTIFICATION ---
-        error_msg = str(e)
-        print(f"Erreur AD pour {user_id}: {error_msg}")
-        logger.error(f"Erreur LDAP pour {user_id}: {error_msg}")
-        if 'invalidCredentials' in error_msg or '49' in error_msg or '52e' in error_msg:
-            raise Exception("Tentative de connexion échouée : Nom utilisateur ou mot de passe incorrect")
-        elif 'account disabled' in error_msg.lower() or '52b' in error_msg or '533' in error_msg:
-            raise Exception("Compte désactivé")
-        elif 'account locked' in error_msg.lower() or '775' in error_msg or '530' in error_msg:
-            raise Exception("Compte verrouillé")
-        elif 'password expired' in error_msg.lower() or '532' in error_msg:
-            raise Exception("Mot de passe expiré")
-        else:
-            raise Exception("Erreur d'authentification AD")
-    except LDAPSocketOpenError as e:
-        print(f"Erreur de connexion AD pour {user_id}: {str(e)}")
-        raise Exception("Erreur de connexion au serveur AD")
-    except Exception as e:
-        # --- GESTION DES AUTRES ERREURS ---
-        error_msg = str(e)
-        print(f"Erreur générale pour {user_id}: {error_msg}")
-        logger.error(f"Erreur LDAP pour {user_id}: {error_msg}")
-        if 'no such object' in error_msg.lower() or '525' in error_msg:
-            raise Exception("Votre compte n'est pas valide dans l'annuaire de l'entreprise ENEO")
-        else:
-            raise Exception("Erreur technique lors de l'authentification AD")
+        msg = str(e)
+        logger.warning("Échec du bind LDAP (code AD : %s)", _ad_code(msg))
+        if 'account disabled' in msg.lower() or '533' in msg:
+            raise LDAPAuthError("Compte désactivé")
+        if 'account locked' in msg.lower() or '775' in msg:
+            raise LDAPAuthError("Compte verrouillé")
+        if 'password expired' in msg.lower() or '532' in msg:
+            raise LDAPAuthError("Mot de passe expiré")
+        raise LDAPAuthError("Nom utilisateur ou mot de passe incorrect")
+    except LDAPSocketOpenError:
+        logger.error("Serveur LDAP injoignable (%s)", server_url)
+        raise LDAPAuthError("Le serveur d'annuaire est injoignable")
+    except Exception:
+        logger.exception("Erreur technique lors de l'authentification LDAP")
+        raise LDAPAuthError("Erreur technique lors de l'authentification AD")
     finally:
-        # --- DÉCONNEXION SÉCURISÉE ---
         try:
-            if 'conn' in locals() and conn.bound:
+            if conn is not None and conn.bound:
                 conn.unbind()
-                print("Connexion AD fermée")
-        except Exception as unbind_error:
-            print(f"Erreur lors de la déconnexion AD: {unbind_error}")
- 
-def ldap_login_with_fallback(user_id, password):
-    """
-    Version avec fallback superadmin (optionnel)
-    """
-    try:
-        return ldap_login(user_id, password)
-    except Exception as error:
-        # Fallback pour superadmin local si nécessaire
-        SUPERADMIN_PASSWORD = os.getenv("SUPERADMIN_PASSWORD")
-        if user_id == 'admin' and password and password == SUPERADMIN_PASSWORD:
-            print('Authentification Superadmin locale réussie !')
-            return {
-                'username': 'admin',
-                'dn': 'local/superadmin',
-                'displayName': 'Super Administrateur',
-                'email': 'admin@eneo.cm'
-            }
-        # Propager l'erreur originale si ce n'est pas le superadmin
-        raise error
- 
-# Exemple d'utilisation
-if __name__ == "__main__":
-    # Test de la fonction
-    try:
-        # Remplacez par vos identifiants de test
-        user_info = ldap_login_with_fallback("votre_utilisateur", "votre_mot_de_passe")
-        print("Authentification réussie:")
-        print(user_info)
-    except Exception as e:
-        print(f"Erreur: {e}")
+        except Exception:
+            logger.debug("Erreur lors de la fermeture de la connexion LDAP", exc_info=True)
+
+
+def _ad_code(message):
+    """Extrait le sous-code AD (52e, 533...) sans journaliser le message complet."""
+    for code in ('52e', '52b', '525', '530', '531', '532', '533', '701', '773', '775'):
+        if code in message:
+            return code
+    return 'inconnu'

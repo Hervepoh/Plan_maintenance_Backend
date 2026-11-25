@@ -56,7 +56,8 @@ class WorkflowTransitionSerializer(serializers.ModelSerializer):
     def get_role_info(self, obj):
         # obj.validations est le related_name défini sur WorkflowValidation.
         # On prend la première validation liée (une transition a généralement 1 validation).
-        validation = obj.validations.select_related('role').first()
+        # .all() profite d'un prefetch_related('validations__role') éventuel.
+        validation = next(iter(obj.validations.all()), None)
         if validation and validation.role:
             return {
                 'id':        str(validation.role.id),

@@ -49,11 +49,20 @@ def _get_depart(travail: Travail) -> str| None:
     item = travail.reference.items.filter(type__nom='DEPART').first() # type: ignore[attr-defined]
     return item.valeur if item else None
 
+def _niveau_coupure(travail: Travail):
+    """
+    Niveau de coupure normalisé. Le modèle stocke POSTES / RAME / DEPARTS ;
+    l'algorithme raisonne en POSTE / RAME / DEPART (avant cette correction,
+    POSTES et DEPARTS n'étaient jamais reconnus).
+    """
+    return {'POSTES': 'POSTE', 'DEPARTS': 'DEPART'}.get(travail.niveau_coupure, travail.niveau_coupure)  # type: ignore[attr-defined]
+
+
 def _est_coupure_au_poste(travail: Travail) -> bool:
     """travaux transport coupe toujours au niveau du poste, quel que soit le champ niveau_coupure."""
     if travail.segment == 'TRANSPORT':
         return True
-    return travail.niveau_coupure == 'POSTE' # type: ignore[attr-defined]
+    return _niveau_coupure(travail) == 'POSTE'
 
 
 
@@ -105,8 +114,8 @@ def _partage_ressource(travail_a: Travail, travail_b: Travail) -> bool:
     depart_a = _get_depart(travail_a)
     depart_b = _get_depart(travail_b)
     
-    coupure_a = travail_a.niveau_coupure # type: ignore[attr-defined]
-    coupure_b = travail_b.niveau_coupure # type: ignore[attr-defined]
+    coupure_a = _niveau_coupure(travail_a)
+    coupure_b = _niveau_coupure(travail_b)
     
      # Cas 2 : coupure rame → compatible si même rame ou même départ de rame
     if coupure_a == 'RAME' and coupure_b == 'RAME':

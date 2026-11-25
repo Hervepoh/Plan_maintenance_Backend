@@ -1,16 +1,12 @@
-from venv import logger
-
+from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
-from security.models import UserRole
-from security.serializers import RoleSerializer
-from .models import Utilisateur, EntiteMetier, UniteDemanderesse
-from referentiel.serializers import RegionSerializer
-from django.contrib.auth.hashers import make_password, check_password
-from utils import LDAP_connect
-from rest_framework_simplejwt.tokens import RefreshToken
-import logging
 
-Logger = logging.getLogger(__name__)
+from security.models import Role
+from security.serializers import RoleSerializer
+from referentiel.models import Region
+from referentiel.serializers import RegionSerializer
+from .models import Utilisateur, EntiteMetier, UniteDemanderesse
+
 
 class EntiteMetierSerializer(serializers.ModelSerializer):
     class Meta:
@@ -30,6 +26,13 @@ class UniteDemanderesseSerializer(serializers.ModelSerializer):
         read_only_fields = ['created_at']
 
 
+def utilisateur_queryset():
+    """Queryset optimisé pour UtilisateurSerializer (rôles + permissions préchargés)."""
+    return Utilisateur.objects.select_related('entite_metier', 'region').prefetch_related(
+        'user_roles__role__role_permissions__permission'
+    )
+
+
 class UtilisateurSerializer(serializers.ModelSerializer):
     roles = serializers.SerializerMethodField()
     entite_metier = EntiteMetierSerializer(read_only=True)
@@ -37,14 +40,15 @@ class UtilisateurSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Utilisateur
-        fields = ['id','username', 'first_name', 'last_name', 'email',  'is_active', 'is_ldap', 'roles', 'entite_metier','first_connection', 'region']
+        fields = ['id', 'username', 'first_name', 'last_name', 'email', 'is_active', 'is_ldap',
+                  'roles', 'entite_metier', 'first_connection', 'region']
 
     def get_roles(self, obj):
-        # Récupère les roles de l'utilisateur via UserRole
-        user_roles = UserRole.objects.filter(user=obj).select_related('role')
-        roles = [ur.role for ur in user_roles]
+        # .all() profite du prefetch de utilisateur_queryset() (pas de requête par ligne)
+        roles = [ur.role for ur in obj.user_roles.all()]
         return RoleSerializer(roles, many=True).data
-    
+
+
 class UtilisateurUpdateSerializer(serializers.ModelSerializer):
     entite_metier = EntiteMetierSerializer(read_only=True)
     entite_metier_id = serializers.PrimaryKeyRelatedField(
@@ -69,76 +73,56 @@ class UtilisateurUpdateSerializer(serializers.ModelSerializer):
             'entite_metier_id',
         ]
 
+    def validate_username(self, value):
+        qs = Utilisateur.objects.filter(username=value)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("Ce nom d'utilisateur est déjà utilisé.")
+        return value
+
+
 class LoginSerializer(serializers.Serializer):
+    """Schéma d'entrée du login (la logique d'authentification est dans LoginAPIView)."""
     username = serializers.CharField(max_length=150)
-    password = serializers.CharField(min_length=8, write_only=True)
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
 
-    def validate(self, attrs):
-        username = attrs['username']
-        password = attrs['password']
 
-        if not username.isalnum():
-            raise serializers.ValidationError("Username doit être alphanumérique")
-
-        try:
-            user = Utilisateur.objects.get(username=username)
-        except Utilisateur.DoesNotExist:
-            raise serializers.ValidationError("Identifiants invalides")
-        if user.is_active == False:
-            raise serializers.ValidationError("account blocked")
-        if user.is_deleted == True:
-            raise serializers.ValidationError("user does not exist")
-
-        if user.is_ldap:
-            try:
-                LDAP_connect.ldap_login(username, password)
-                logger.info("LDAP Auth OK pour %s", username)
-            except Exception as e:
-                logger.warning("Échec LDAP pour %s : %s", username, str(e))
-                raise serializers.ValidationError("Identifiants invalides")
-        else:
-            if not check_password(password, user.password):
-                raise serializers.ValidationError("Identifiants invalides")
-
-        refresh = RefreshToken()
-        refresh['user_id'] = str(user.id)
-        
-        access = refresh.access_token
-        access['user_id'] = str(user.id)
-        
-        return {
-            'access': str(refresh.access_token),
-            'refresh': str(refresh),
-        }
-
-class LoginResponseSerializer(serializers.Serializer):
-    user_id = serializers.CharField()
-    username = serializers.CharField()
-    first_name = serializers.CharField()
-    last_name = serializers.CharField()
-    role = serializers.CharField()
-    ldap_dn = serializers.CharField(allow_blank=True)
-    ldap_groups = serializers.ListField(child=serializers.CharField())
-    first_password_change_required = serializers.BooleanField(default=False)
-    region = serializers.CharField(allow_blank=True)
-   
-    
 class CreateUserSerializer(serializers.Serializer):
     username = serializers.CharField(max_length=150)
-    first_name = serializers.CharField(max_length=150)
-    last_name = serializers.CharField(max_length=150)
-    email = serializers.EmailField()
-    password = serializers.CharField(min_length=8, write_only=True)
+    first_name = serializers.CharField(max_length=100)
+    last_name = serializers.CharField(max_length=100)
+    email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
+    password = serializers.CharField(write_only=True, required=False, allow_blank=True, trim_whitespace=False)
     is_ldap = serializers.BooleanField(default=False)
-    code_role = serializers.CharField(max_length=100)
-    region = serializers.UUIDField(required=False, allow_null=True)
-    entite_metier = serializers.UUIDField(required=False, allow_null=True)
+    code_role = serializers.SlugRelatedField(slug_field='code_role', queryset=Role.objects.all())
+    region = serializers.PrimaryKeyRelatedField(queryset=Region.objects.all(), required=False, allow_null=True)
+    entite_metier = serializers.PrimaryKeyRelatedField(
+        queryset=EntiteMetier.objects.all(), required=False, allow_null=True
+    )
+
+    def validate_username(self, value):
+        if Utilisateur.objects.filter(username=value).exists():
+            raise serializers.ValidationError("Ce nom d'utilisateur est déjà utilisé.")
+        return value
+
+    def validate(self, attrs):
+        password = attrs.get('password')
+        if attrs.get('is_ldap'):
+            # Le mot de passe d'un compte LDAP est géré par l'Active Directory.
+            attrs['password'] = None
+            return attrs
+        if not password:
+            raise serializers.ValidationError({"password": "Le mot de passe est obligatoire pour un compte local."})
+        candidate = Utilisateur(username=attrs['username'], first_name=attrs['first_name'],
+                                last_name=attrs['last_name'], email=attrs.get('email'))
+        try:
+            validate_password(password, user=candidate)
+        except Exception as exc:  # django.core.exceptions.ValidationError
+            raise serializers.ValidationError({"password": list(getattr(exc, 'messages', [str(exc)]))})
+        return attrs
 
 
 class SetPasswordSerializer(serializers.Serializer):
-    new_password = serializers.CharField(min_length=8, write_only=True)
-
-
-class ToggleStatusSerializer(serializers.Serializer):
-    pass  
-        
+    current_password = serializers.CharField(write_only=True, required=False, allow_blank=True, trim_whitespace=False)
+    new_password = serializers.CharField(write_only=True, trim_whitespace=False)

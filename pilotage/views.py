@@ -36,7 +36,7 @@ def workflow_list_create(request):
     #lister les workflows
     
     if request.method == 'GET':
-        workflows = Workflow.objects.all()
+        workflows = Workflow.objects.prefetch_related('steps')
         serializer = WorkflowSerializer(workflows, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
     #creer un workflow
@@ -158,7 +158,9 @@ def transition_list_create(request, workflow_id):
         return Response({"error": "Workflow introuvable"},status=status.HTTP_404_NOT_FOUND)
 
     if request.method == 'GET':
-        transitions = WorkflowTransition.objects.filter(workflow=workflow)
+        transitions = WorkflowTransition.objects.filter(workflow=workflow).select_related(
+            'from_step', 'to_step', 'go_back_to'
+        ).prefetch_related('validations__role')
         serializer = WorkflowTransitionSerializer(transitions, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -314,11 +316,7 @@ def execute_workflow_transition(request, planning_id):
         return Response({"error": "Transition introuvable"},status=status.HTTP_404_NOT_FOUND)
 
     result = execute_transition(planning, transition, request.user, comment)
-
-    if not result['success']:
-        return Response({"error": result['error']},status=status.HTTP_400_BAD_REQUEST)
-
-    return Response(result, status=status.HTTP_200_OK)
+    return _transition_response(result)
 
 #  REFUSER UNE TRANSITION
 @extend_schema(
@@ -351,8 +349,14 @@ def reject_workflow_transition(request, planning_id):
         return Response({"error": "Transition introuvable"},status=status.HTTP_404_NOT_FOUND)
 
     result = reject_transition(planning, transition, request.user, motif)
+    return _transition_response(result)
 
-    return Response(result, status=status.HTTP_200_OK)
+
+def _transition_response(result):
+    if result.get('success'):
+        return Response(result, status=status.HTTP_200_OK)
+    code = status.HTTP_403_FORBIDDEN if result.get('code') == 'forbidden' else status.HTTP_400_BAD_REQUEST
+    return Response({"error": result['error']}, status=code)
 
 
 #  HISTORIQUE D'UN PLANNING
@@ -419,6 +423,8 @@ def workflow_plannings(request, workflow_id):
             status=status.HTTP_404_NOT_FOUND
         )
     
-    planning = Planning.objects.filter(workflow=workflow)
+    planning = Planning.objects.filter(workflow=workflow).select_related(
+        'entite_metier', 'workflow', 'current_step', 'cree_par', 'modifie_par'
+    )
     serializer = PlanningSerializer(planning, many=True)
     return Response(serializer.data, status=status.HTTP_200_OK)

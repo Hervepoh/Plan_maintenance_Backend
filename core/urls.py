@@ -9,11 +9,9 @@ from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView, Spec
 
 
 urlpatterns = [
-   
-]
-
-urlpatterns = [
     path('admin/', admin.site.urls),
+    # Renouvellement du jeton d'accès (utilisé automatiquement par le frontend)
+    path('api/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
     path('users/', include('user.urls'), name= 'user' ),
     path('exploitation/', include('exploitation.urls'), name= 'exploitation' ),
     path('', include('pilotage.urls'), name= 'pilotage' ),

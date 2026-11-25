@@ -1,15 +1,24 @@
+import logging
+
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.utils import timezone
-from rest_framework.viewsets import ModelViewSet
-from rest_framework.decorators import action, api_view,permission_classes
+from drf_spectacular.utils import extend_schema, extend_schema_view
+from rest_framework import status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.permissions import IsAuthenticated
-from rest_framework import status
-from drf_spectacular.utils import extend_schema, extend_schema_view
-from .models import Utilisateur, EntiteMetier, UniteDemanderesse
+from rest_framework.viewsets import ModelViewSet
+from rest_framework_simplejwt.tokens import RefreshToken
+
 from security.models import Role, UserRole
-from security.permission import HasPermissionFactory
-from .serializers import(
+from security.permission import HasPermissionFactory, ReadOnlyOrHasAnyPermission
+from security.services import user_has_permission
+from utils import LDAP_connect
+from .models import Utilisateur, EntiteMetier, UniteDemanderesse
+from .serializers import (
     CreateUserSerializer,
     SetPasswordSerializer,
     UtilisateurSerializer,
@@ -17,250 +26,237 @@ from .serializers import(
     UniteDemanderesseSerializer,
     UtilisateurUpdateSerializer,
     LoginSerializer,
+    utilisateur_queryset,
 )
-from django.contrib.auth import authenticate
-from utils import LDAP_connect 
-from rest_framework_simplejwt.tokens import RefreshToken
+
+logger = logging.getLogger(__name__)
+
+INVALID_CREDENTIALS = {
+    "error-en": "Invalid username or password",
+    "error-fr": "Nom d'utilisateur ou mot de passe invalide",
+}
 
 
 @extend_schema(
     tags=["Users"],
     request=CreateUserSerializer,
-    responses={201: {"type": "object"}, 400: {"type": "object"}, 500: {"type": "object"}},
+    responses={201: UtilisateurSerializer, 400: {"type": "object"}},
     description="Créer un nouvel utilisateur avec rôle"
 )
 @api_view(['POST'])
 @permission_classes([IsAuthenticated, HasPermissionFactory('MANAGE_USERS')])
 def create_user(request):
-    
-    try:
-        try: 
-            role = Role.objects.get(code_role = request.data['code_role'])
-        except Role.DoesNotExist: 
-            return Response({
-                'error-fr':'Role non existant',
-                'error-en': 'this Role do not exist'},
-                            status=status.HTTP_400_BAD_REQUEST)
-        
-        user = Utilisateur.objects.create_user(
-            username = request.data['username'],
-            first_name = request.data['first_name'],
-            last_name = request.data['last_name'],
-            email = request.data['email'],
-            password = request.data['password'],
-            first_connection = True,
-            is_ldap = request.data['is_ldap'],
-            region_id=request.data.get('region'), # correction ajoutée on recupere l'id de region.
-            entite_metier = EntiteMetier.objects.get(id=request.data['entite_metier']) if request.data.get('entite_metier') else None
-        )
-        UserRole.objects.create(
-            user = user,
-            role = role
-        )
-        
-        return Response({
-            "error-en" :"User created",
-            "error-fr":'Utilisateur crée'},
-                        status=status.HTTP_201_CREATED)
-    
-    except Exception as e: 
-        return Response({'error':str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    serializer = CreateUserSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
 
-# list all user
+    # Transaction : l'utilisateur n'est jamais créé sans son rôle.
+    with transaction.atomic():
+        user = Utilisateur.objects.create_user(
+            username=data['username'],
+            email=data.get('email') or None,
+            password=data.get('password'),
+            first_name=data['first_name'],
+            last_name=data['last_name'],
+            first_connection=not data['is_ldap'],
+            is_ldap=data['is_ldap'],
+            region=data.get('region'),
+            entite_metier=data.get('entite_metier'),
+            created_by=request.user.username,
+        )
+        UserRole.objects.create(user=user, role=data['code_role'])
+
+    user = utilisateur_queryset().get(pk=user.pk)
+    return Response(UtilisateurSerializer(user).data, status=status.HTTP_201_CREATED)
+
 
 @extend_schema(
     tags=["Users"],
     responses={200: UtilisateurSerializer(many=True)},
-    description="Récupérer la liste de tous les utilisateurs"
+    description="Récupérer la liste de tous les utilisateurs (actifs et désactivés)"
 )
 @api_view(['GET'])
-@permission_classes([IsAuthenticated,HasPermissionFactory('MANAGE_USERS')])
+@permission_classes([IsAuthenticated, HasPermissionFactory('MANAGE_USERS')])
 def get_users(request):
-    # if not request.user.is_authenticated:
-    #     return Response(
-    #         {'error': 'Authentification requise'}, 
-    #         status=status.HTTP_401_UNAUTHORIZED)
+    users = utilisateur_queryset().filter(is_deleted=False).order_by('username')
+    return Response(UtilisateurSerializer(users, many=True).data)
 
-    users = Utilisateur.objects.filter(is_deleted = False)
-    serializer = UtilisateurSerializer(users, many = True)
-    if serializer.is_valid:
-        return Response(serializer.data) 
-
-# find user
 
 @extend_schema(
     tags=["Users"],
-    responses={200: UtilisateurSerializer, 404: {"type": "object"}},
-    description="Récupérer les informations d'un utilisateur"
+    responses={200: UtilisateurSerializer, 403: {"type": "object"}, 404: {"type": "object"}},
+    description="Récupérer les informations d'un utilisateur (soi-même ou avec MANAGE_USERS)"
 )
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def find_user(request, user_id):
-    try :
-        user = Utilisateur.objects.get(id=user_id)
+    # Un utilisateur ne peut consulter que sa propre fiche, sauf administrateur.
+    if str(request.user.pk) != str(user_id) and not user_has_permission(request.user, 'MANAGE_USERS'):
+        return Response({'error-fr': "Accès refusé", 'error-en': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
+    try:
+        user = utilisateur_queryset().get(id=user_id)
     except Utilisateur.DoesNotExist:
         return Response({
             'error-en': 'User does not exist',
-            'error-fr': 'l\'utilisateur n\'exsite pas'},
-                        status=status.HTTP_404_NOT_FOUND)
-    
-    serialzer =UtilisateurSerializer(user, many=False)
-    return Response(serialzer.data, status=status.HTTP_200_OK)
+            'error-fr': "L'utilisateur n'existe pas"},
+            status=status.HTTP_404_NOT_FOUND)
+    return Response(UtilisateurSerializer(user).data, status=status.HTTP_200_OK)
 
-# update user
 
 @extend_schema(
     tags=["Users"],
     request=UtilisateurUpdateSerializer,
     responses={200: UtilisateurSerializer, 400: {"type": "object"}, 404: {"type": "object"}},
-    description="Mettre à jour les informations d'un utilisateur"
+    description="Mettre à jour un utilisateur. `code_role` (optionnel) remplace son rôle principal."
 )
 @api_view(['PUT', 'PATCH'])
-@permission_classes([IsAuthenticated,HasPermissionFactory('MANAGE_USERS')])
+@permission_classes([IsAuthenticated, HasPermissionFactory('MANAGE_USERS')])
 def get_update_user(request, user_id):
     try:
-        
-        user = Utilisateur.objects.get(id =user_id)
+        user = Utilisateur.objects.get(id=user_id)
     except Utilisateur.DoesNotExist:
         return Response({'error-en': 'User not found',
-                         'error-fr':'l\'utilisateur n\'existe pas'},
+                         'error-fr': "L'utilisateur n'existe pas"},
                         status=status.HTTP_404_NOT_FOUND)
-    
-    if request.method == 'PUT':
-        serializer = UtilisateurUpdateSerializer(user, data=request.data)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_200_OK)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    
-    if request.method == 'PATCH':
-    
-        serializer = UtilisateurUpdateSerializer(user, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_200_OK)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    
-    #Update role si fourni
-    if request.data.get('code_role'):
-       role = Role.objects.get(code_rol=request.data.get('code_role'))
-       user_role = UserRole.objects.filter(user=user).first()
 
-       if user_role:
-          user_role.role = role
-          user_role.save()
-       else:
-           UserRole.objects.create(user=user, role=role)
+    serializer = UtilisateurUpdateSerializer(user, data=request.data, partial=request.method == 'PATCH')
+    serializer.is_valid(raise_exception=True)
 
-    return Response({"error-en": "User updated",
-                     'error-fr': 'Utilisateur mis à jour'},
-                    status=status.HTTP_200_OK)
+    code_role = request.data.get('code_role')
+    role = None
+    if code_role:
+        role = Role.objects.filter(code_role=code_role).first()
+        if role is None:
+            return Response({'code_role': ["Rôle inexistant."]}, status=status.HTTP_400_BAD_REQUEST)
 
-    
-# delete user (soft delete)
+    with transaction.atomic():
+        serializer.save(modify_by=request.user.username, modify_at=timezone.now())
+        if role is not None:
+            user_role = UserRole.objects.filter(user=user).first()
+            if user_role:
+                if user_role.role_id != role.id:
+                    user_role.role = role
+                    user_role.save()
+            else:
+                UserRole.objects.create(user=user, role=role)
+
+    user = utilisateur_queryset().get(pk=user.pk)
+    return Response(UtilisateurSerializer(user).data, status=status.HTTP_200_OK)
+
+
 @extend_schema(
     tags=["Users"],
     responses={200: {"type": "object"}, 404: {"type": "object"}},
-    description="Désactiver un utilisateur"
+    description="Désactiver un utilisateur (il reste visible dans la liste et peut être réactivé)"
 )
-@api_view(['DELETE'])   
-@permission_classes([IsAuthenticated,HasPermissionFactory('MANAGE_USERS')]) 
+@api_view(['DELETE'])
+@permission_classes([IsAuthenticated, HasPermissionFactory('MANAGE_USERS')])
 def delete_user(request, user_id):
-    try:    
+    # NB : « suppression » = désactivation réversible. Le compte reste dans la
+    # liste (is_deleted=False) pour pouvoir être restauré via restore_user.
+    try:
         user = Utilisateur.objects.get(id=user_id)
-        user.is_active = False
-        user.is_deleted = False
-        user.save()
-        return Response({
-            "error-en": "User desactivated successfully",
-            "error-fr": "utilisateur désactiver avec succes"},
-                        status=status.HTTP_200_OK)
-
     except Utilisateur.DoesNotExist:
         return Response({'error-en': 'User not found',
-                         'error-fr': 'l\'utilisateur n\'existe pas'},
+                         'error-fr': "L'utilisateur n'existe pas"},
                         status=status.HTTP_404_NOT_FOUND)
-    
-    
-    
-#restauration d'un utilisateur
+    if user.pk == request.user.pk:
+        return Response({'error-fr': "Vous ne pouvez pas désactiver votre propre compte",
+                         'error-en': 'You cannot deactivate your own account'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    user.is_active = False
+    user.modify_by = request.user.username
+    user.modify_at = timezone.now()
+    user.save(update_fields=['is_active', 'modify_by', 'modify_at'])
+    return Response({
+        "message-en": "User deactivated successfully",
+        "message-fr": "Utilisateur désactivé avec succès"},
+        status=status.HTTP_200_OK)
+
+
 @extend_schema(
     tags=["Users"],
     responses={200: {"type": "object"}, 400: {"type": "object"}, 404: {"type": "object"}},
     description="Réactiver un utilisateur"
 )
 @api_view(['PATCH'])
-@permission_classes([IsAuthenticated,HasPermissionFactory('MANAGE_USERS')])
+@permission_classes([IsAuthenticated, HasPermissionFactory('MANAGE_USERS')])
 def restore_user(request, user_id):
     try:
         user = Utilisateur.objects.get(id=user_id)
-          
-        if user.is_active:
-            return Response({'error-fr': 'Cet utilisateur est déja actif',
-                             'error-en':'User is already active'},
-                            status=status.HTTP_400_BAD_REQUEST) 
-
-        user.is_active = True #reactivation
-        user.is_deleted = False
-        user.save()
-
-        return Response({'error-fr': 'Utilisateur restauré avec succès',
-                         'error-en':'User reactvated successfully'},
-                        status=status.HTTP_200_OK)
-
     except Utilisateur.DoesNotExist:
         return Response({'error-fr': 'Utilisateur non trouvé',
-                         'error-en':'User not found'},
+                         'error-en': 'User not found'},
                         status=status.HTTP_404_NOT_FOUND)
 
+    if user.is_active:
+        return Response({'error-fr': 'Cet utilisateur est déjà actif',
+                         'error-en': 'User is already active'},
+                        status=status.HTTP_400_BAD_REQUEST)
 
-# changer de password
+    user.is_active = True
+    user.is_deleted = False
+    user.save(update_fields=['is_active', 'is_deleted'])
+    return Response({'message-fr': 'Utilisateur restauré avec succès',
+                     'message-en': 'User reactivated successfully'},
+                    status=status.HTTP_200_OK)
+
 
 @extend_schema(
     tags=["Users"],
     request=SetPasswordSerializer,
     responses={200: {"type": "object"}, 400: {"type": "object"}},
-    description="Changer le mot de passe de l'utilisateur connecté"
+    description=(
+        "Changer le mot de passe de l'utilisateur connecté. "
+        "`current_password` est obligatoire, sauf lors de la première connexion."
+    )
 )
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def change_password(request):
-    user = request.user   
-    new_password = request.data.get('new_password') 
-    
-    if not new_password:
-        return Response({"error-fr": "mot de passe requis",
-                         'error-en': 'password required'},
+    user = request.user
+    serializer = SetPasswordSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    new_password = serializer.validated_data['new_password']
+    current_password = serializer.validated_data.get('current_password') or ''
+
+    if user.is_ldap:
+        return Response({"error-fr": "Le mot de passe d'un compte LDAP se change dans l'Active Directory.",
+                         "error-en": "LDAP account passwords are managed by Active Directory."},
                         status=status.HTTP_400_BAD_REQUEST)
-    
-    #controle sur la longueur du password
-    if len(new_password) < 8:
-        return Response({"error-fr": "mot de passe trop court.Au moins 8 caractères",
-                         'error-en': 'short password! at least 8 characters'},
+
+    if not user.first_connection and not user.check_password(current_password):
+        return Response({"current_password": ["Mot de passe actuel incorrect."]},
                         status=status.HTTP_400_BAD_REQUEST)
-    
+
+    try:
+        validate_password(new_password, user=user)
+    except DjangoValidationError as exc:
+        return Response({"new_password": list(exc.messages)}, status=status.HTTP_400_BAD_REQUEST)
+
     user.set_password(new_password)
-    
-    if hasattr(user, "first_connection"):
-        user.first_connection = False
-        
-    user.save()
-    
-    return Response({"error-fr": "Mot de passe mis à jour avec succès!",
-                     'error-en': 'password Updated!'},
+    user.first_connection = False
+    user.save(update_fields=['password', 'first_connection'])
+
+    return Response({"message-fr": "Mot de passe mis à jour avec succès !",
+                     "message-en": "Password updated!"},
                     status=status.HTTP_200_OK)
 
 
-
-    #login api
 class LoginAPIView(APIView):
     """
-    API endpoint pour l'authentification des utilisateurs
-    Supporte l'authentification locale et LDAP
+    Authentification (locale ou LDAP).
+
+    - Message d'erreur identique que le compte existe ou non (pas
+      d'énumération des comptes).
+    - Le statut « compte bloqué » n'est révélé qu'après vérification du mot
+      de passe.
+    - Nombre de tentatives limité par IP (throttle « login »).
     """
-    permission_classes = []  # Pas d'authentification requise pour le login
-    authentication_classes = []  # Pas d'authentification requise pour le login
-    
+    permission_classes = []
+    authentication_classes = []
+    throttle_scope = 'login'
+
     @extend_schema(
         tags=["Users"],
         request=LoginSerializer,
@@ -278,91 +274,52 @@ class LoginAPIView(APIView):
         },
         description="Authentification utilisateur avec username et password"
     )
-    def post(self, request) :
-        username = request.data["username"]
-        password = request.data["password"]
+    def post(self, request):
+        username = (request.data.get("username") or "").strip()
+        password = request.data.get("password") or ""
 
         if not username or not password:
             return Response(
-                {'error-en':'username et password requis',
-                 'error-fr':'non d\'utilisateur et mot de passe requis'},
+                {'error-en': 'Username and password are required',
+                 'error-fr': "Nom d'utilisateur et mot de passe requis"},
                 status=status.HTTP_400_BAD_REQUEST)
-            
-        # Vérifier l'existence de l'utilisateur dans notre BD
-        try: 
-            user = Utilisateur.objects.get(username=username)
-            
-        except Utilisateur.DoesNotExist:
-            
-            return Response(
-                {"error-en":"user does not exist",
-                 'error-fr': 'l\'utilisateur n\'existe pas'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        # Vérifications de l'état du compte
-        
-        if user.is_active == False:
-            
-            return Response(
-                {"error-en":"account blocked",
-                 'error-fr': 'compte blocké'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-          
-        if user.is_deleted == True:
-            
-            return Response(
-                {"error-en":"user does not exist",
-                 'error-fr': 'l\'utilisateur n\'existe pas'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-        
-        #Authentification : LDAP ou locale 
-          
-        if user.is_ldap :
-            # L'utilisateur est dans l'Active Directory -> on délègue l'auth à LDAP_connect
+
+        user = utilisateur_queryset().filter(username=username, is_deleted=False).first()
+        if user is None:
+            return Response(INVALID_CREDENTIALS, status=status.HTTP_400_BAD_REQUEST)
+
+        if user.is_ldap:
             try:
-                
                 LDAP_connect.ldap_login(username, password)
-                #logger.info("LDAP Authentificationc  OK pour %s", username)
-            except Exception as e:
-                # logger.warning("Échec LDAP pour %s : %s", username, str(e))
-                return Response({"error-en":"Invalid username and password",
-                                 "error-fr":"mot-de-passe ou nom d\'utilisateur invalide"},
-                                status=status.HTTP_400_BAD_REQUEST)
-                
-        else:
-            # Authentification Django standard (password hashé en BD)
-            auth = authenticate(username=username , password=password)
-            
-            if auth is None :
-                return Response({"error-en":"Invalid username and password",
-                                 "error-fr":"mot-de-passe ou nom d\'utilisateur invalide"},
-                                status=status.HTTP_400_BAD_REQUEST)
-                 
-         # Mise à jour de la dernière connexion 
+            except LDAP_connect.LDAPAuthError as exc:
+                return Response({**INVALID_CREDENTIALS, "detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        elif not user.check_password(password):
+            return Response(INVALID_CREDENTIALS, status=status.HTTP_400_BAD_REQUEST)
+
+        if not user.is_active:
+            return Response(
+                {"error-en": "Account blocked",
+                 "error-fr": "Compte bloqué. Contactez l'administrateur."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
         user.last_connection_at = timezone.now()
-        user.save(update_fields=['last_connection_at']) 
-                
-        # Génération des tokens JWT         
+        user.save(update_fields=['last_connection_at'])
+
         refresh = RefreshToken.for_user(user)
-    
-        #Sérialisation des informations utilisateur (depuis notre BD)
-        user_data = UtilisateurSerializer(user).data
-        
-        return Response ({
-            "user_id" : str(user.id),
-            "access" :  str(refresh.access_token),
-            "user": user_data,
-            "refresh" :  str(refresh),
-            "first_connection" : user.first_connection,
+        return Response({
+            "user_id": str(user.id),
+            "access": str(refresh.access_token),
+            "user": UtilisateurSerializer(user).data,
+            "refresh": str(refresh),
+            "first_connection": user.first_connection,
         }, status=status.HTTP_200_OK)
-    
+
+
 class LogoutAPIView(APIView):
     """Déconnexion de l'utilisateur : blacklist du refresh token"""
     permission_classes = [IsAuthenticated]
-    
+
     @extend_schema(
         tags=["Users"],
         request={"type": "object", "properties": {"refresh": {"type": "string"}}},
@@ -370,19 +327,17 @@ class LogoutAPIView(APIView):
         description="Déconnexion et blacklist du refresh token"
     )
     def post(self, request):
-        try:
-            refresh_token = request.data.get('refresh')
-            if refresh_token:
-                token = RefreshToken(refresh_token)
-                token.blacklist()
-        except Exception :
-            pass # token déjà expiré ou invalide, on laisse passer
-        #request.session.flush()
-        return Response({'success': True,'message': 'Déconnexion réussie'}, status=status.HTTP_200_OK)
+        refresh_token = request.data.get('refresh')
+        if refresh_token:
+            try:
+                RefreshToken(refresh_token).blacklist()
+            except Exception:
+                # Jeton déjà expiré ou invalide : la déconnexion reste effective.
+                pass
+        return Response({'success': True, 'message': 'Déconnexion réussie'}, status=status.HTTP_200_OK)
 
 
-        
-@extend_schema_view(
+_USERS_TAGS = dict(
     list=extend_schema(tags=["Users"]),
     create=extend_schema(tags=["Users"]),
     retrieve=extend_schema(tags=["Users"]),
@@ -390,27 +345,27 @@ class LogoutAPIView(APIView):
     partial_update=extend_schema(tags=["Users"]),
     destroy=extend_schema(tags=["Users"]),
 )
+
+
+@extend_schema_view(**_USERS_TAGS)
 class EntiteMetierViewSet(ModelViewSet):
-    queryset = EntiteMetier.objects.all()
+    queryset = EntiteMetier.objects.select_related('region').all().order_by('name')
     serializer_class = EntiteMetierSerializer
+    permission_classes = [IsAuthenticated, ReadOnlyOrHasAnyPermission]
+    write_permissions = ['MANAGE_USERS', 'MANAGE_WORKFLOW']
 
 
-@extend_schema_view(
-    list=extend_schema(tags=["Users"]),
-    create=extend_schema(tags=["Users"]),
-    retrieve=extend_schema(tags=["Users"]),
-    update=extend_schema(tags=["Users"]),
-    partial_update=extend_schema(tags=["Users"]),
-    destroy=extend_schema(tags=["Users"]),
-)
+@extend_schema_view(**_USERS_TAGS)
 class UniteDemanderesseViewSet(ModelViewSet):
     queryset = UniteDemanderesse.objects.select_related('entite_metier').all().order_by('nom')
     serializer_class = UniteDemanderesseSerializer
+    permission_classes = [IsAuthenticated, ReadOnlyOrHasAnyPermission]
+    write_permissions = ['MANAGE_USERS', 'MANAGE_WORKFLOW']
 
     def get_queryset(self):
         qs = super().get_queryset()
         entite_id = self.request.query_params.get('entite_metier_id')
-        if entite_id:
+        if entite_id and entite_id not in ('undefined', 'null'):
             qs = qs.filter(entite_metier_id=entite_id)
         return qs
 
@@ -418,13 +373,13 @@ class UniteDemanderesseViewSet(ModelViewSet):
 @extend_schema(
     tags=["Users"],
     responses={200: UtilisateurSerializer(many=True)},
-    description="Récupérer la liste des charges de consignation"
+    description="Récupérer la liste des chargés de consignation actifs"
 )
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def get_charges_consignation(request):
-    from security.models import UserRole
-    user_roles = UserRole.objects.filter(role__code_role="CHARGE_CONSIGNATION").select_related('user')
-    users = [ur.user for ur in user_roles if ur.user.is_active and not ur.user.is_deleted]
-    serializer = UtilisateurSerializer(users, many=True)
-    return Response(serializer.data)
+    users = utilisateur_queryset().filter(
+        user_roles__role__code_role="CHARGE_CONSIGNATION",
+        is_active=True, is_deleted=False,
+    ).distinct().order_by('last_name', 'first_name')
+    return Response(UtilisateurSerializer(users, many=True).data)

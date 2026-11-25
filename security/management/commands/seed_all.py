@@ -109,6 +109,7 @@ class Command(BaseCommand):
             {"nom": "Créer un travail",            "code": "CREATE_TRAVAIL",     "module": "PLAN"},
             {"nom": "Modifier un travail",         "code": "UPDATE_TRAVAIL",     "module": "PLAN"},
             {"nom": "Analyser chevauchements",     "code": "ANALYSE_CHEVAUCHEMENTS","module": "PLAN"},
+            {"nom": "Programmer un travail",       "code": "PROGRAM_TRAVAUX",    "module": "PLAN"},
             # Module DDR
             {"nom": "Générer une DDR",             "code": "GENERATE_DDR",       "module": "DDR"},
             {"nom": "Décider sur une DDR",         "code": "DECIDE_DDR",         "module": "DDR"},
@@ -141,7 +142,8 @@ class Command(BaseCommand):
                     "MANAGE_WORKFLOW", "WORKFLOW_TRANSITION", "WORKFLOW_REJECT",
                     "CREATE_PLANNING", "UPDATE_PLANNING", "CREATE_TRAVAIL",
                     "UPDATE_TRAVAIL", "ANALYSE_CHEVAUCHEMENTS",
-                    "GENERATE_DDR", "DECIDE_DDR", "DIFFUSE_NAPT"
+                    "GENERATE_DDR", "DECIDE_DDR", "DIFFUSE_NAPT",
+                    "PROGRAM_TRAVAUX",
                 ]
             },
             {
@@ -158,7 +160,9 @@ class Command(BaseCommand):
                 "code_role": "GESTIONNAIRE",
                 "permissions": [
                     "WORKFLOW_TRANSITION", "MANAGE_WORKFLOW",
-                    "ANALYSE_CHEVAUCHEMENTS", "DIFFUSE_NAPT"
+                    "ANALYSE_CHEVAUCHEMENTS", "DIFFUSE_NAPT",
+                    "CREATE_PLANNING", "UPDATE_PLANNING",
+                    "CREATE_TRAVAIL", "UPDATE_TRAVAIL",
                 ]
             },
             {
@@ -172,7 +176,8 @@ class Command(BaseCommand):
                 "nom": "Centre de Conduite des Réseaux",
                 "code_role": "CCR",
                 "permissions": [
-                    "DECIDE_DDR", "WORKFLOW_TRANSITION", "WORKFLOW_REJECT"
+                    "DECIDE_DDR", "WORKFLOW_TRANSITION", "WORKFLOW_REJECT",
+                    "PROGRAM_TRAVAUX", "DIFFUSE_NAPT",
                 ]
             },
             {

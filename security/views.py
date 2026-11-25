@@ -32,21 +32,23 @@ from drf_spectacular.utils import extend_schema
 )
 @api_view(['POST'])
 @permission_classes([IsAuthenticated, HasPermissionFactory('MANAGE_ROLES')])
-def create_role (request):
-    if request.method == 'POST' :
-        Role.objects.create(
-            nom = request.data["nom_role"],
-            code_role = request.data["code_role"],
-            description = request.data["description"]
-        )
-        return Response({
-            "message-en": "role Created",
-            "message": 'role Crée'
-        },status=status.HTTP_201_CREATED)
+def create_role(request):
+    serializer = CreateRoleSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    if Role.objects.filter(code_role=data['code_role']).exists():
+        return Response({"code_role": ["Un rôle avec ce code existe déjà."]}, status=status.HTTP_400_BAD_REQUEST)
+    if Role.objects.filter(nom=data['nom_role']).exists():
+        return Response({"nom_role": ["Un rôle avec ce nom existe déjà."]}, status=status.HTTP_400_BAD_REQUEST)
+    Role.objects.create(
+        nom=data['nom_role'],
+        code_role=data['code_role'],
+        description=data.get('description', ''),
+    )
     return Response({
-        "error-en": 'Only Method POST is Allowed',
-        "error-fr": "seule la méthode POST est autorisée"
-    },status=status.HTTP_400_BAD_REQUEST)
+        "message-en": "Role created",
+        "message": 'Rôle créé'
+    }, status=status.HTTP_201_CREATED)
 
 #list roles
 @extend_schema(
@@ -57,10 +59,8 @@ def create_role (request):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated,HasPermissionFactory('MANAGE_ROLES')])
 def get_role(request):
-    role = Role.objects.all()
-    serializer = RoleSerializer(role, many = True)
-    if serializer.is_valid :
-        return Response(serializer.data)
+    roles = Role.objects.prefetch_related('role_permissions__permission').order_by('nom')
+    return Response(RoleSerializer(roles, many=True).data)
     
 #update role
 @extend_schema(
@@ -73,26 +73,27 @@ def get_role(request):
 @permission_classes([IsAuthenticated,HasPermissionFactory('MANAGE_ROLES')])
 def get_update_role(request, code_role):
     try:
-        role = Role.objects.get(code_role = code_role )   
-        
-        if request.method == 'GET' :
-            serializer = RoleSerializer(role, many = False)
-            return Response(serializer.data) 
-        
-        if request.method == 'PUT':
-            role.code_role = request.data['code_role']
-            role.nom = request.data['nom']
-            role.description = request.data['description']
-            
-            role.save()
-            return Response({"error-en":"Role Updated",
-                             "error-fr":"Role mis à jour"},
-                            status=status.HTTP_200_OK) 
-     
-    except Exception as e :
-        return Response({"error-en" : "Role not found",
-                         "error-fr":"Role introuvable"},
-                        status=status.HTTP_400_BAD_REQUEST)
+        role = Role.objects.get(code_role=code_role)
+    except Role.DoesNotExist:
+        return Response({"error-en": "Role not found",
+                         "error-fr": "Rôle introuvable"},
+                        status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'GET':
+        return Response(RoleSerializer(role).data)
+
+    serializer = UpdateRoleSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    if Role.objects.filter(code_role=data['code_role']).exclude(pk=role.pk).exists():
+        return Response({"code_role": ["Un rôle avec ce code existe déjà."]}, status=status.HTTP_400_BAD_REQUEST)
+    role.code_role = data['code_role']
+    role.nom = data['nom']
+    role.description = data.get('description', role.description)
+    role.save()
+    return Response({"message-en": "Role updated",
+                     "message-fr": "Rôle mis à jour"},
+                    status=status.HTTP_200_OK)
     
     
 #supprimer un role
@@ -129,10 +130,8 @@ def delete_role(request, code_role):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated,HasPermissionFactory('MANAGE_PERMISSIONS')])
 def get_permission(request):
-    permisssion = Permission.objects.all()
-    serializer = PermissionSerializer(permisssion, many = True)
-    if serializer.is_valid :
-        return Response(serializer.data)
+    permissions = Permission.objects.all().order_by('module', 'code')
+    return Response(PermissionSerializer(permissions, many=True).data)
 
 #create permission
 @extend_schema(
@@ -144,15 +143,19 @@ def get_permission(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated, HasPermissionFactory('MANAGE_PERMISSIONS')])
 def create_permission(request):
-    if request.method == 'POST' :
-        Permission.objects.create(
-            nom = request.data["nom_permission"],
-            code = request.data["code_permission"],
-            description = request.data["description"],
-            module = request.data["module"]
-        )
-        return Response({'message': 'Permission Created'}, status=status.HTTP_201_CREATED)
-    return Response({'Error': 'Method not Allowed'}, status=status.HTTP_400_BAD_REQUEST)
+    serializer = CreatePermissionSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    if Permission.objects.filter(code=data['code_permission']).exists():
+        return Response({"code_permission": ["Une permission avec ce code existe déjà."]},
+                        status=status.HTTP_400_BAD_REQUEST)
+    Permission.objects.create(
+        nom=data['nom_permission'],
+        code=data['code_permission'],
+        description=data.get('description', ''),
+        module=data['module'],
+    )
+    return Response({'message': 'Permission créée'}, status=status.HTTP_201_CREATED)
 
 #update permissions
 @extend_schema(
@@ -165,27 +168,29 @@ def create_permission(request):
 @permission_classes([IsAuthenticated, HasPermissionFactory('MANAGE_PERMISSIONS')])
 def get_update_permission(request, code_permission):
     try:
-        permisison = Permission.objects.get(code = code_permission )   
-        
-        if request.method == 'GET' :
-            serializer = PermissionSerializer(permisison, many = False)
-            return Response(serializer.data) 
-        
-        if request.method == 'PUT':
-            permisison.code = request.data['code_permission']
-            permisison.nom = request.data['nom']
-            permisison.description = request.data['description']
-            permisison.module = request.data['module']
-            
-            permisison.save()
-            return Response({"error-en":"Permission Updated",
-                             'error-fr':"permission mise-à-jour"},
-                            status=status.HTTP_200_OK) 
-        
-    except Exception as e :
-        return Response({"error-en" : "permission not found",
-                         "error-fr":"permission introuvable"},
+        permission = Permission.objects.get(code=code_permission)
+    except Permission.DoesNotExist:
+        return Response({"error-en": "Permission not found",
+                         "error-fr": "Permission introuvable"},
+                        status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'GET':
+        return Response(PermissionSerializer(permission).data)
+
+    serializer = UpdatePermissionSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    if Permission.objects.filter(code=data['code_permission']).exclude(pk=permission.pk).exists():
+        return Response({"code_permission": ["Une permission avec ce code existe déjà."]},
                         status=status.HTTP_400_BAD_REQUEST)
+    permission.code = data['code_permission']
+    permission.nom = data['nom']
+    permission.description = data.get('description', permission.description)
+    permission.module = data['module']
+    permission.save()
+    return Response({"message-en": "Permission updated",
+                     "message-fr": "Permission mise à jour"},
+                    status=status.HTTP_200_OK)
     
     
 #supprimer une permission
